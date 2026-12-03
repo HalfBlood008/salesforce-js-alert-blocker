@@ -1,0 +1,153 @@
+name: Block JavaScript alert() in Salesforce
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - "**"
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  detect-alert:
+    name: Detect JavaScript alert() usage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository (read-only)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Scan JavaScript and HTML source files
+        shell: bash
+        env:
+          GH_ACTOR: ${{ github.actor }}
+          GH_REF_NAME: ${{ github.head_ref || github.ref_name }}
+          GH_SHA: ${{ github.sha }}
+          GH_EVENT_NAME: ${{ github.event_name }}
+          GH_PR_NUMBER: ${{ github.event.pull_request.number || 'Not applicable' }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_SERVER_URL: ${{ github.server_url }}
+          GH_RUN_ID: ${{ github.run_id }}
+          GH_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          ALERT_PATTERN = re.compile(r"(?<![\w$])(?:window\s*\.\s*)?alert\s*\(", re.IGNORECASE)
+          SOURCE_SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".html", ".htm"}
+
+          def mask_comments_and_strings(line, in_block_comment):
+              out = list(line)
+              i = 0
+              quote = None
+              while i < len(line):
+                  if in_block_comment:
+                      end = line.find("*/", i)
+                      stop = len(line) if end == -1 else end + 2
+                      for j in range(i, stop):
+                          if out[j] != "\n":
+                              out[j] = " "
+                      i = stop
+                      if end == -1:
+                          return "".join(out), True
+                      in_block_comment = False
+                      continue
+                  if quote:
+                      if line[i] == "\\":
+                          out[i] = " "
+                          if i + 1 < len(line):
+                              out[i + 1] = " "
+                          i += 2
+                          continue
+                      if line[i] == quote:
+                          out[i] = " "
+                          quote = None
+                      elif line[i] != "\n":
+                          out[i] = " "
+                      i += 1
+                      continue
+                  if line.startswith("//", i):
+                      for j in range(i, len(line)):
+                          if out[j] != "\n":
+                              out[j] = " "
+                      break
+                  if line.startswith("/*", i):
+                      in_block_comment = True
+                      continue
+                  if line[i] in ("'", '"', "`"):
+                      quote = line[i]
+                      out[i] = " "
+                      i += 1
+                      continue
+                  i += 1
+              return "".join(out), in_block_comment
+
+          def scan_text(text, file_path, start_line=1):
+              findings = []
+              in_block_comment = False
+              for line_number, line in enumerate(text.splitlines(), start_line):
+                  searchable, in_block_comment = mask_comments_and_strings(line, in_block_comment)
+                  if ALERT_PATTERN.search(searchable):
+                      findings.append((file_path, line_number, line.strip()))
+              return findings
+
+          result = subprocess.run(["git", "ls-files", "-z"], check=True, stdout=subprocess.PIPE)
+          paths = [Path(item.decode("utf-8", errors="replace")) for item in result.stdout.split(b"\0") if item]
+          files = [p for p in paths if p.suffix.lower() in SOURCE_SUFFIXES and p.is_file()]
+          findings = []
+          for source_file in files:
+              try:
+                  text = source_file.read_text(encoding="utf-8", errors="replace")
+                  findings.extend(scan_text(text, source_file.as_posix()))
+              except OSError as error:
+                  print(f"::warning::Could not read {source_file}: {error}")
+          findings = sorted(set(findings), key=lambda item: (item[0], item[1]))
+
+          author = subprocess.run(["git", "log", "-1", "--format=%an <%ae>"], check=True, text=True, capture_output=True).stdout.strip() or "Unknown"
+          commit_message = subprocess.run(["git", "log", "-1", "--format=%s"], check=True, text=True, capture_output=True).stdout.strip() or "Not available"
+          actor = os.getenv("GH_ACTOR", "Unknown")
+          branch = os.getenv("GH_REF_NAME", "Unknown")
+          sha = os.getenv("GH_SHA", "Unknown")
+          repository = os.getenv("GH_REPOSITORY", "")
+          server = os.getenv("GH_SERVER_URL", "https://github.com")
+          run_url = f"{server}/{repository}/actions/runs/{os.getenv('GH_RUN_ID', '')}/attempts/{os.getenv('GH_RUN_ATTEMPT', '1')}"
+
+          print("\n" + "=" * 72)
+          print("                 JAVASCRIPT ALERT SCAN REPORT")
+          print("=" * 72)
+          print(f"Result          : {'FAILED' if findings else 'PASSED'}")
+          print(f"Triggered by    : {actor}")
+          print(f"Commit author   : {author}")
+          print(f"Branch          : {branch}")
+          print(f"Commit          : {sha[:12]}")
+          print(f"Commit message  : {commit_message}")
+          print(f"Event           : {os.getenv('GH_EVENT_NAME', 'Unknown')}")
+          print(f"Pull request    : {os.getenv('GH_PR_NUMBER', 'Not applicable')}")
+          print(f"Files scanned   : {len(files)}")
+          print(f"Workflow run    : {run_url}")
+          print("-" * 72)
+
+          if findings:
+              print(f"ALERT CALLS FOUND: {len(findings)}")
+              for number, (file_path, line_number, source_line) in enumerate(findings, 1):
+                  print(f"\n[{number}] File       : {file_path}")
+                  print(f"    Line       : {line_number}")
+                  print(f"    Code       : {source_line}")
+                  safe = source_line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::error file={file_path},line={line_number},title=Executable alert() detected::{safe}")
+              print("\n" + "=" * 72)
+              print("BLOCKED: Remove the executable alert() call(s) before merging.")
+              print("=" * 72)
+              sys.exit(1)
+          print("No executable alert() calls found.")
+          print("=" * 72)
+          PY
